@@ -1,0 +1,11 @@
+shadcn-vi for phone-kit
+==================================================
+
+The files scripts/phone_kit/sdk/shadcn-vi/shadcn-vi.css and shadcn-vi.js are
+part of phone-kit's bundled SDK and are marked MIT OR Apache-2.0 in their headers.
+They follow the look of shadcn/ui (https://ui.shadcn.com) and match
+shadcn-vi (https://github.com/dazacode/shadcn-vi).
+
+phone-kit / RealWeb is licensed under MIT OR Apache-2.0, at your option.
+Full license texts: LICENSE-MIT and LICENSE-APACHE in the package root.
+Lucide icon license: licenses/Lucide-ISC.txt.

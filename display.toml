@@ -1,0 +1,9 @@
+# Canonical RealWeb handset display configuration.
+# Keep CSS dimensions fixed to preserve the current mobile layout; increase output density.
+[display]
+render_width = 1035
+render_height = 1809
+css_width = 345
+css_height = 603
+device_scale_factor = 3.0
+capture_fps = 30

@@ -1,0 +1,13 @@
+{
+  "spec": 1,
+  "id": "dazacode.phone-kit",
+  "name": "RealWeb (phone-kit runtime)",
+  "version": "0.0.3",
+  "description": "RealWeb v0.0.3 browser app by oyy, based on dazacode's phone-kit handset Render Target runtime. ID kept as dazacode.phone-kit for phone-kit app compatibility.",
+  "authors": ["oyy", "dazacode"],
+  "license": "MIT OR Apache-2.0",
+  "kind": "plugin",
+  "framework": { "id": "vise", "version": ">=0.5.2" },
+  "entry": "plugins/phone-kit.asi",
+  "builds": ["xbox-1.0.2.1"]
+}

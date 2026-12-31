@@ -272,14 +272,14 @@ static void VISE_CALL on_key(void *user, uint32_t vk, int32_t down, uint32_t mod
        second copy through the older VISE key channel. */
     if (InterlockedCompareExchange(&s.native_mode_active, 0, 0))
         return;
-    /* In ordinary mode, Esc and R are handled by the phone runtime as Back/Home
-       keys instead of reaching the game or relying on the per-frame key poll. */
+    /* In ordinary mode, Esc is Back (exit to phone home) and R returns to RealWeb's
+       home page first, then exits to phone home when already there. */
     if (vk == VK_ESCAPE) {
         send_line("{\"t\":\"return_home\"}", strlen("{\"t\":\"return_home\"}"));
         return;
     }
     if (vk == 'R' || vk == 'r') {
-        send_line("{\"t\":\"return_home\"}", strlen("{\"t\":\"return_home\"}"));
+        send_line("{\"t\":\"return_app_home\"}", strlen("{\"t\":\"return_app_home\"}"));
         return;
     }
     if (mods & VISE_KEY_MOD_SHIFT)

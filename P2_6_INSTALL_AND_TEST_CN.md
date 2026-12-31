@@ -1,6 +1,6 @@
 # P2.6 原生键鼠接管候选源码包
 
-> **历史记录，仅供开发过程参考，不代表 v0.0.3 当前状态。**
+> **历史记录，仅供开发过程参考，不代表 v0.0.4 当前状态。**
 > 本文是 P2.6 阶段的安装与测试记录。v0.0.3 已在 Windows/MSVC 上完成编译，并在 VODKA Continued 环境实机部署与持续迭代；当前安装路径、目录术语、验收结果和已知问题请以发行包内的 README_安装说明.txt 与发布说明为准。本文后续“尚未编译/未实机验证”等表述仅反映 P2.6 当时状态。
 
 ## 本版目标
@@ -40,7 +40,7 @@ powershell -ExecutionPolicy Bypass -File .\BUILD_P2_6.ps1
 7. 在接管状态关闭手机/切换其他 App：确认输入 owner 被释放，不残留键盘或鼠标按下状态。
 
 ## 重要限制
-- 【历史阶段说明，不代表 v0.0.3】本源码包在 P2.6 当时尚未在 Windows/MSVC 编译，也未在 GTA VI 实机验证；当前 v0.0.3 已编译并部署验证，最新状态见发布说明与 README。
+- 【历史阶段说明，不代表 v0.0.3】本源码包在 P2.6 当时尚未在 Windows/MSVC 编译，也未在 GTA VI 实机验证；当前版本状态见 README_安装说明.txt、REVISION_SUMMARY_CN.md 与发布说明。
 - 网页收到的是合成 DOM Pointer/Mouse/KeyboardEvent，并非系统级 trusted input；依赖 `event.isTrusted` 的网页控件可能拒绝事件。
 - 当前鼠标坐标把 ViceHook 游戏窗口归一化坐标映射到 WebView2 viewport；游戏内手机矩形区域的精确映射需要实机校准。
 - IME/中文输入法组合输入尚未实现完整 composition 流程；基础字符、按键和常见修饰键已接入候选实现。

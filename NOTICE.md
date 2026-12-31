@@ -1,7 +1,7 @@
 # Notices
 
 RealWeb modification: MIT OR Apache-2.0, copyright/credits as listed below.
-Based on phone-kit (MIT OR Apache-2.0). RealWeb v0.0.3 modifications by oyy; original phone-kit by dazacode.
+Based on phone-kit (MIT OR Apache-2.0). RealWeb modifications by oyy (v0.0.3 / v0.0.4); original phone-kit by dazacode.
 The package contains no Rockstar Games or Take-Two content.
 
 ## Bundled third-party components
@@ -9,8 +9,6 @@ The package contains no Rockstar Games or Take-Two content.
 - VISE Developer SDK header (`vise.h` / VISE ABI definitions), from VISE (letilav0/VISE), MIT License,
   Copyright (c) 2026 letilav0. Full text: `licenses/VISE-SDK-MIT.txt`. Only the SDK header/ABI is used;
   the VISE runtime itself is not bundled in this archive.
-- ViceHook SDK headers and import library (`native-input/SDK/`) are retained for compiling the native
-  input ASI. They belong to their respective authors and are not modified by RealWeb.
 - `shadcn-vi` phone SDK files (`scripts/phone_kit/sdk/shadcn-vi/shadcn-vi.css` and `shadcn-vi.js`),
   part of phone-kit, marked MIT OR Apache-2.0 in their headers, styling after shadcn/ui
   (https://ui.shadcn.com) and matching shadcn-vi (https://github.com/dazacode/shadcn-vi).

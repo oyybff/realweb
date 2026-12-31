@@ -1,40 +1,5 @@
-# Rust build output
-host/target/
-target/
-**/target/
-
-# C / C++ build output
-plugin/out/
-plugin/**/out/
-native-input/build/
-native-input/**/build/
-build/
-out/
-*.obj
-*.pdb
-*.ilk
-
-# Release archives and temporary files
+/host/target/
+/target/
+/plugin/out/
 /dist/
-*.zip
-*.7z
-*.rar
-*.tar.gz
-*.log
-*.tmp
-*.lock
-
-# IDE / local editor state
-.vscode/
-.idea/
-*.suo
-*.user
-*.sln.docstates
-
-# Local generated previews and cache
-**/*.jpeg
-**/*.jpg
-**/*.png
-!docs/images/*.jpg
-!mod/**/icon.png
-!examples/**/icon.png
+/spike/**/*.jpg

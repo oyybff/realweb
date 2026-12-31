@@ -1,9 +1,60 @@
+## RC4.4（帧节奏与响应优化 + 主页说明精简，基于 RC4.3；Host 已重新编译）
+- 诊断依据（本机 18:43–18:56 实机日志）：动态页面期间每个新帧都在游戏线程解码 1035×1809 JPEG（RGBA 7,489,260 字节，vise.log 单局 3559 次 `picture_load`），`perf hitch: severe` 52 次、`top vise-luau` 单帧 17–65 ms；launcher.log 显示真实帧间隔中位数 46 ms、95 分位 66 ms（30 fps 预算 33.3 ms），30 fps 目标掉到约 20 fps。游戏端 DLSS 插帧 2x 在此间隔上生成过渡帧，把相邻两帧的页面内容混在一起 → 动态页强拖影；刷新率与输入延迟同时变差。
+- `host/src/main.rs`（重新编译）：
+  - `deliver_pending_screencast()`：截屏新帧到达即写盘并下发，不再等下一次游戏 tick；Luau 仍保持每 tick 只解码最新一帧，因此平均少等约一个 tick 的显示延迟。
+  - 鼠标 CDP 串行分发：某条 `Input.dispatchMouseEvent` 120 ms 内没等到完成回调就继续发下一条（最多连续 3 次；用代次编号丢弃迟到的旧回调），重页面下点击/松键不再被慢的 mouseMoved 卡住（上一局日志出现过 1759 ms 才送到 CDP 的积压）。
+  - 键盘 `Input.dispatchKeyEvent` 改为非阻塞发送，不再泵消息阻塞宿主。
+- `phone_kit_runtime.luau`：新增帧预算保护——相邻 render tick 间隔 > 38 ms 且上一 tick 刚解码过时，本 tick 暂不解码（保留最新待解码帧，下一 tick 再解），最多隔一 tick 解码一次；tick 间隔恢复后自动回到每 tick 解码。
+- `index.html`：主页底部说明删除“鼠标大小可在顶部选 2X（默认）或 1X（一半）”；2X/1X 按钮、localStorage 持久化与 `cursor_size` 事件不变。
+- 拖影归因：RealWeb 每帧用不透明整屏精灵覆盖手机 Render Target（日志确认解码首像素 alpha=FF，无叠加混合），拖影来自游戏端 DLSS 插帧对“世界内动态屏幕”的插值；RC4.4 通过恢复游戏帧节奏使相邻帧位移与间隔变小，拖影应明显减轻。若仍明显，可临时将启动器“插帧”切 Off 做 A/B 对照确认。
+- 待 GTA VI 实机确认：动态页面帧率/拖影、点击与打字延迟、主页底部说明、2X/1X 切换。
+
+## RC4.3（脚本与主页调整，基于 RC4.2；Host/ASI 二进制与 RC4.2 相同）
+- RealWeb 主页移除「桌面模式」按钮（网页固定为手机模式），右上角改为「鼠标大小：2X / 1X」两个可选项；2X 为 RC4.2 默认指针大小，1X 为缩至一半。
+- 鼠标大小选择写入本机 `localStorage`（键 `realweb.cursorSize`），页面加载与点击时通过现有 `emit` 通道（`name:"cursor_size"`）通知 Luau 运行时，无需重新编译 Host。
+- `phone_kit_runtime.luau`：新增 `cursor_scale`（默认 2）；`draw_native_cursor()` 高度 = `CURSOR_HEIGHT × (1X 时 0.5)`，宽度按 86:128 同比缩放；收到 `cursor_size` 事件后即时切换。
+- 主页底部说明文字同步更新（网页固定为手机模式；鼠标大小可选 2X/1X）。
+- 本调整为脚本/页面层改动，未改动 `phone-kit-host.exe`、`phone-kit.asi`、`PhoneKitNativeInput.asi`；离线渲染与 Host 探针已验证点击切换、事件下发与持久化，待 GTA VI 实机确认指针大小切换效果。
+
+## RC4.2（源码候选，基于 RC4.1）
+- 修正游戏侧光标坐标：`draw_native_cursor()` 改用 `ui_kit_draw` 的 UI 单位（`D.width()`×`D.height()`，1080 高）而不是 Render Target 像素 1035×1809；光标尖端不再偏离 CDP 命中位置（此前玩家照着光标点击，真实点击落在别处，表现为左键无反应）。
+- 光标改为预渲染透明 PNG `scripts/phone_kit/cursor.png`（白色填充、黑色描边、经典箭头带尾、尖端在左上角热点），窗口高度 62 UI 单位（≈34.6 CSS px）；缺图时退化为内置 26 行跨距表绘制同一轮廓。
+- Host 页面适配器的点击兜底改为“每个可信 CDP mousedown 只认领一次按键”的计数匹配，去掉时间窗判断，避免双击/视频播放立刻暂停。
+- 回退失败的 RC4.2（ClickPipelineCursorFix）对鼠标调度器的 `page_sent`/`Work::Idle` 改动，恢复 RC4.1 已验证的 CDP 串行分发链路。
+- 本候选已完成 Windows 编译与本地 Host 探针点击验证，待 GTA VI 实机确认。
+
+## RC4.1（源码候选）
+- 修正 CDP mouseMoved 在按钮边沿前错误使用新按钮状态的问题，移动事件现在使用边沿前状态，随后再发送按下/抬起。
+- 将游戏侧独立光标改为黑描边白填充的箭头形状，并对 Render Target 边缘进行裁切。
+- 本候选尚未完成 Windows 编译和 GTA VI 实机验证。
+
+## GTA6 RealWeb v0.0.4 RC4 — Native Cursor independent render (experimental)
+
+- 移除注入网页的 DOM 光标绘制；页面适配器只保留 CSS 坐标用于输入/点击 fallback。
+- Host 在收到 ASI `native_mouse` 时立即更新最新光标快照，和 CDP 串行输入队列解耦。
+- Host 每次收到游戏侧 `tick` 只向 Luau 发送一份最新快照，避免把 ASI 高频采样全部堆入 VISE 事件队列。
+- Luau 在手机 Render Target 绘制网页帧后叠加独立光标，显示不再等待 CDP 命令完成或 WebView2 下一张截图。
+- 预期仍有至多一个游戏帧的事件交接延迟；网页 hover/点击命中仍由 CDP/WebView2 驱动。
+- **实验源码候选**：未运行 Windows 编译、Rust 测试或 GTA VI 实机回归；`dist` 中 EXE/ASI 仍为 RC3 旧产物，必须先重编，禁止直接安装现有二进制。
+
+> Historical changelog: some early v0.0.3 entries below record stage-specific measurements and flow-control notes that were later superseded. See PACKAGE_NOTE_CN.md and the v0.0.4 RC4 section below for current experimental candidate behavior.
+
+## GTA6 RealWeb v0.0.4 RC2 — serialized mouse input and cursor synchronization (2026-12-29)
+
+- Replaced fire-and-forget per-sample CDP mouse movement with a serialized dispatcher: at most one mouse CDP command is in flight.
+- Consecutive pending move-only samples are coalesced to the newest coordinate, preventing stale pointer positions from accumulating while WebView2 is busy.
+- Mouse press/release and wheel actions remain FIFO and are never dropped or coalesced across.
+- [RC2 historical behavior] The in-page cursor message was posted only after the corresponding CDP mouse action batch completed. RC4 removes that DOM cursor and uses a separate game-side overlay.
+- Added three queue behavior tests and a warning log when a mouse sample waits at least 25 ms before CDP dispatch.
+- Build script now marks BUILD IN PROGRESS / BUILD FAILED and deploys NativeInput to the live ViceHook directory only after all build/staging steps succeed.
+- Source-only candidate: Windows compilation and GTA VI in-game validation are pending.
+
 ## GTA6 RealWeb v0.0.3 — CDP screencast capture at 1035x1809 (Host 0.3.1, 2026-12-29)
 
 - Replaced the per-frame synchronous `CapturePreview` loop in normal in-game mode with WebView2 CDP `Page.startScreencast` + `Page.screencastFrame` event receiver (`GetDevToolsProtocolEventReceiver`), JPEG quality 80, maxWidth/maxHeight 1035×1809 (resolution unchanged). `--render` previews still use `CapturePreview`.
-- Flow control is tied to the game: one unacknowledged frame is buffered; the Host sends `Page.screencastFrameAck` only when a game `tick` consumes it (or immediately in probe/no-tick mode), so Chromium paints/captures the next frame only when the game is ready and static pages produce no frames. If no frame arrives within 1.8s the Host automatically falls back to `CapturePreview`.
+- Flow control (corrected to match the current implementation): on each screencast frame the Host immediately sends `Page.screencastFrameAck` (not gated on game tick), stores only the newest pending frame for the game tick to consume, and drops older frames. If no valid frame arrives within 1.8s, or after a valid frame a wrong-size streak lasts 1.8s, the Host automatically falls back to `CapturePreview`.
 - CDP calls from screencast event callbacks use a new fire-and-forget path (`cdp_call_async`) so they do not pump messages inside a WebView2 event handler; synchronous `cdp_call` there caused the ack to deadlock.
-- Probe results at 1035×1809: continuous pointer-move benchmark 21.3 fps → 34.0 fps (move-limited ~30Hz input); 150 page-changing moves at 8ms produced 150 frames = 64.2 fps; with per-frame `tick` sync 150 ticks produced 136 frames = 57.9 fps (PowerShell send pace ~64Hz). Probe click chain still passes; 18 Host unit tests pass (added base64 payload test). In-game decode/VISE behavior still needs user verification.
+- Probe results at 1035×1809: continuous pointer-move benchmark 21.3 fps → 34.0 fps (move-limited ~30Hz input); 150 page-changing moves at 8ms produced 150 frames = 64.2 fps; with per-frame `tick` sync 150 ticks produced 136 frames = 57.9 fps (PowerShell send pace ~64Hz). Probe click chain still passes; 18 Host unit tests passed at that stage (current suite: 26 tests). In-game decode/VISE behavior still needs user verification.
 
 ## GTA6 RealWeb v0.0.3 — game-tick frame sync (Host 0.3.1 + Luau, 2026-12-29)
 
@@ -116,3 +167,13 @@ ASI 增加不依赖命名管道的本地诊断日志，Host 增加管道连接�
 - ASI `PhoneKitNativeInput.asi`：修正鼠标横纵灵敏度不一致（按游戏窗口宽高与手机页面 345×603 的纵横比补偿 Y 轴增益，使相同物理位移对应相同 CSS 像素位移）；鼠标采样间隔 4ms→2ms。
 - Host `phone-kit-host.exe`：普通鼠标移动与滚轮改用异步 CDP 调用，不再阻塞 UI 线程；screencast 收到帧立即 ack 并只保留最新帧，由游戏 tick 取最新帧，减少一帧级输入延迟；页面光标改用 `translate3d` 并去掉 `drop-shadow` 滤镜。
 - 探针：`bench-input.ps1` 120 次移动 8ms 间隔产出 86 帧（43.1 fps）；`probe-host.ps1` 点击经 CDP 命中；`cargo test` 通过。
+
+
+## GTA6 RealWeb v0.0.4 — Native Input / Navigation candidate (2026-12-29)
+
+- Added configurable ViceHook keyboard-handler shielding via `PhoneKitNativeInput.ini`: global shield enable/disable, exact plugin filename exclusions, and strict mode that refuses takeover if complete shielding cannot be established.
+- Split Windows task-switching shortcut blocking from PrintScreen/media/browser-key blocking. Screenshot/media keys are allowed by default.
+- Reworked NativeInput worker lifecycle: workers are owned and joined by the script thread; a ViceHook unload handler requests shutdown; DllMain detach no longer releases input owners or writes to the pipe under Loader Lock.
+- Reduced duplicate ordinary-mode R request debounce from 800 ms to 180 ms and added three debounce unit tests.
+- Clarified controls: ordinary-mode R returns external pages to RealWeb home, then exits to the phone desktop; native-mode R remains a webpage key; native-mode ESC invokes WebView2 browser Back (`GoBack`) rather than sending Escape to the page.
+- RC1 source candidate. Run `BUILD_P2_6.ps1` on Windows; only when `dist/BUILD_STATUS_CN.txt` reports `Windows build completed` are the EXE/ASI files in `dist/` valid v0.0.4 build outputs. In-game regression remains to be completed per `TEST_CHECKLIST_CN.md`.

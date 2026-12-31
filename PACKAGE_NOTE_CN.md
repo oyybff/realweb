@@ -1,5 +1,25 @@
-> **历史记录，仅供开发过程参考，不代表 v0.0.3 当前状态。**
-> 本文保留开发各阶段的记录，其中出现的“17 项/18 项单测”、旧版截图性能数据、旧配置和旧验证结论均已被后续实现取代。v0.0.3 当前状态与验收结果请以发行包内的 README_安装说明.txt、NOTICE.md 和发布说明为准：源码包含 23 项单元测试，测试通过情况以 Windows 构建日志为准；采集采用 CDP screencast（收到帧立即 ACK、只保留最新帧、由游戏 tick 消费），并在无有效帧或连续错误尺寸帧达到阈值时回退 CapturePreview。
+# RealWeb v0.0.4 RC4 Native Cursor 实验源码包说明
+
+本包以 RC3 ViewportFix 为基础，加入游戏侧独立光标绘制。**这是实验源码候选，不是可直接安装的成品包。** `dist/` 中的 EXE/ASI 是 RC3 旧二进制，必须先在 Windows 重新编译，再进入 GTA VI 实机回归。
+
+详细实现、延迟边界和验收清单见 `RC4_NATIVE_CURSOR_REFACTOR_CN.md`。
+
+---
+
+## 当前 RC4 修改
+- Host 收到 ASI `native_mouse` 时先更新最新光标快照，再异步走既有 CDP 输入队列。
+- Host 每个游戏 `tick` 只向 Luau 发送一份最新光标快照，避免高频采样事件堆积。
+- Luau 在手机 Render Target 的网页帧上叠加独立光标；网页适配器不再绘制 DOM 光标。
+- 可见光标不再等待 CDP 完成或下一张网页截图；仍受游戏帧率约束，预期存在最多一帧交接延迟。
+- 网页 hover/点击命中依旧依赖 CDP/WebView2，不等同于网页内容反馈也已零延迟。
+- 未执行 Windows 编译、Rust 测试或 GTA VI 实机测试；`dist` 二进制仍为 RC3，必须重编。
+
+---
+
+## 历史阶段记录（RC2 / RC1）
+
+> **以下为 RC2/RC1 历史记录，仅用于追溯，不代表 RC4 当前行为。**
+> 本文保留开发各阶段的记录，其中出现的“17 项/18 项单测”、旧版截图性能数据、旧配置和旧验证结论均已被后续实现取代。v0.0.4 RC1 当前状态与验收结果请以发行包内的 README_安装说明.txt、NOTICE.md、REVISION_SUMMARY_CN.md 和 dist/BUILD_STATUS_CN.txt 为准：v0.0.4 RC1 源码包含 26 项单元测试（23 项基线 + 3 项 R 去重测试），测试通过情况以 Windows 构建日志为准；采集采用 CDP screencast（收到帧立即 ACK、只保留最新帧、由游戏 tick 消费），并在无有效帧或连续错误尺寸帧达到阈值时回退 CapturePreview。
 
 ## CDP screencast 采集（保持 1035×1809，2026-12-29）
 - 正常游戏模式改用 WebView2 CDP `Page.startScreencast` 推帧（JPEG 质量 80，maxWidth/maxHeight 1035×1809，分辨率未动）；`--render` 预览继续用 `CapturePreview`。
@@ -15,6 +35,7 @@
 ## ESC 崩溃修复与帧解码优化（2026-12-29）
 - 普通模式下 RealWeb 打开时按 ESC：原生 ASI 键盘回调拦截并 `blockGameKey(VK_ESCAPE)`，不再触发 GTA6 暂停菜单（此前由此进入 `larp-image+0x4D9F055` 崩溃），改由 Host 发送 `return_home` 关闭 RealWeb 回到手机桌面；原生键鼠接管模式下 ESC 仍按网页 Escape 转发给页面并屏蔽游戏输入。
 - VISE C 插件 `on_key` 同步增加普通模式 ESC → `return_home` 备用路径。
+- [后续候选行为变更] v0.0.4 Native Input / Navigation 候选将原生键鼠模式 ESC 从“发送网页 Escape”改为 Host 调用 WebView2 `GoBack()`；以新版安装说明和 CHANGELOG 的候选说明为准。
 - Luau 运行时改为只保留最新待加载帧，每个渲染 tick 最多调用一次 `picture_load`，不再把排队中的旧帧全部 JPEG 解码，减少 7.5MB RGBA 无效解码。
 - Host 帧去重哈希从 SipHash 改为 FNV-1a，降低 UI 线程每帧哈希开销。
 - [历史阶段数据] 本版已用新编译的 `phone-kit.asi`、`PhoneKitNativeInput.asi`、`phone-kit-host.exe`、`phone_kit_runtime.luau` 覆盖游戏目录与 `dist/`；17 项单测和本地 Host 探针通过，ESC 实机效果待进游戏确认。
@@ -90,3 +111,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\BUILD_P2_6.ps1 -ViceHookMo
 ## 2026-12-29 延迟与灵敏度更新
 - 已部署到游戏目录与 dist：主页 `index.html`（新提示 + `v0.0.3`）、`PhoneKitNativeInput.asi`（横纵等速 + 2ms 轮询）、`phone-kit-host.exe`（异步鼠标移动 + screencast 立即 ack / 取最新帧）。
 - 游戏运行中替换时采用改名旧文件方式，需完全退出并重新启动游戏后新版 ASI/Host 才生效；旧文件保留为 `*.old-latency`。
+
+
+## v0.0.4 RC1 — Native Input / Navigation 修订
+- 输入屏蔽读取 `native-input/PhoneKitNativeInput.ini`：可关闭全局屏蔽、配置插件白名单、选择是否要求完整屏蔽成功；严格模式下任一目标插件无法建立临时输入所有权时，拒绝进入原生接管。默认屏蔽 Windows 窗口切换快捷键，保留截图/媒体键。
+- 原生 ASI 的工作线程改为由脚本生命周期管理并在退出时 join；注册 ViceHook unload handler 请求有序停机；DllMain detach 不再执行输入所有权释放、互斥锁或管道写入等复杂逻辑。
+- Host 普通模式 R 请求去重窗口从 800ms 缩短为 180ms（新增 3 项单元测试）；原生模式 R 仍作为网页键盘输入；普通模式 R 为“外部网站→RealWeb 主页→手机桌面”；原生模式 ESC 为浏览器后退（GoBack），主页按 ESC 不误退到上一外部网站。
+- 源码完整性：恢复 5 个 ViceHook SDK 文件和 7 个 `.github` 工作流/模板文件；`native-input/CMakeLists.txt` 所引用的 SDK 路径在 ZIP 内实际存在。
+- 快速访问：修复中文目录、生成脚本和快捷方式文件名；`生成快速访问.py` 只更新 `mod/` 与 `dist/` 内的 `index.html`，不再修改硬编码的游戏目录路径。
+- 构建修复：`BUILD_P2_6.ps1` 使用 UTF-8 BOM，兼容 Windows PowerShell 5.1；构建前重新生成 6 个主页入口，运行 `cargo test --locked`，构建成功后同步 `PhoneKitNativeInput.ini` 到发行目录和 ViceHook mods 根目录，并更新 `dist/BUILD_STATUS_CN.txt`。
+- 文档清理：主页版本徽标更新为 `v0.0.4`；安装说明包名、README 的采集描述、CHANGELOG 的旧 ACK/单测说明和 `NOTICE.md` 版本信息已同步。
+- 本修订仍为 RC1 候选：Windows 编译结果以 `dist/BUILD_STATUS_CN.txt` 和构建日志为准，GTA VI 实机回归见 `TEST_CHECKLIST_CN.md`。

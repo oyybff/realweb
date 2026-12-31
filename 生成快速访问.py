@@ -8,8 +8,6 @@ FOLDER = ROOT / "快速访问"
 TARGETS = [
     ROOT / "mod/dazacode.phone-kit/scripts/phone_kit/apps/realweb/index.html",
     ROOT / "dist/dazacode.phone-kit/scripts/phone_kit/apps/realweb/index.html",
-    # 游戏内实际加载的页面（装好即生效，不用再手动复制）
-    Path(r"E:\vodka-continued-win64\scripts\phone_kit\apps\realweb\index.html"),
 ]
 def read_shortcut(path):
     text = path.read_text(encoding="utf-8-sig", errors="replace")

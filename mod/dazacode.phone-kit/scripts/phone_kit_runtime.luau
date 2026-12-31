@@ -16,7 +16,7 @@ local D = require("ui_kit_draw")
 local N = vise.native
 local phone = vise.gameui.phone
 
-local VERSION = "0.3.1"
+local VERSION = "0.3.2"
 local W, H = 1035, 1809
 local RT_FORMAT = 28 -- what Palmshift and vise-trailer allocate with
 local MAX_TILES = 8 -- VISE's limit for added tiles
@@ -50,6 +50,8 @@ local apps = {} -- id -> {label, icon, tile, icon_key}
 local tile_app = {} -- tile id -> app id
 local host_ok = true
 local native_input_mode = false
+local native_cursor = { inside = false, x = 0.5, y = 0.5, buttons = 0, seq = 0 }
+local cursor_scale = 2 -- pointer size chosen on RealWeb's home page: 2 = default (2X), 1 = half (1X)
 local hello_at = -1
 local pending_open: string? = nil -- tile pressed while host is restarting
 local pending_open_at = 0
@@ -63,6 +65,16 @@ local frames = {} -- loaded frames, oldest first: {key, name, seq}
 local unreleased = {} -- picture keys VISE refused to release yet
 local newest_seq = 0
 local pending_frame = nil -- newest host frame not decoded yet: {path, seq}
+-- Frame-budget guard. Decoding a 1035x1809 JPEG on the game thread costs roughly 10-20 ms.
+-- When consecutive render ticks already take longer than the 30 fps budget, decoding every
+-- tick pushes the game down to about 20 fps (which also makes DLSS frame generation smear the
+-- page). In that state decode at most every other tick: the newest frame is kept pending and
+-- decoded on the next tick, so the game, input and WebView2 recover; it resumes automatically
+-- as soon as ticks fit the budget again.
+local BUDGET_SLOW_TICK = 0.038 -- seconds between render ticks above which the game is missing its budget
+local last_tick_at = 0
+local last_decode_tick = false
+local last_budget_log = -100
 
 local rt = { id = nil, entity = nil, original = nil, attached = false, confirmed = false, draws = 0, restoring = false }
 local calls = {} -- id -> {app, at}: calls waiting for another script's answer
@@ -146,6 +158,78 @@ local function give_back(): boolean
 	return true
 end
 
+-- The webpage itself is a captured JPEG. Draw a conventional arrow pointer afterwards
+-- in the game's render-target pass, so it never waits for WebView2/CDP/screencast.
+-- The pointer is a small transparent PNG (white face, black outline, classic arrow with
+-- the tip at the picture's top-left pixel = the hot spot) next to this script in
+-- scripts/phone_kit/cursor.png. It is drawn in the UI kit's coordinate space — the same
+-- one the page frame is drawn in: D.width() x D.height() (1080-high units, ~618 wide
+-- here). It must NOT be placed with render-target pixel values (1035x1809): that put the
+-- visible tip far right/below the point the page actually received clicks at.
+local CURSOR_PATH, CURSOR_NAME = "phone_kit/cursor.png", "pk_cursor"
+local CURSOR_HEIGHT = 62 -- UI units tall at 2X: 62 / 1080 * 1809 = 104 RT px (~35 CSS px on 345x603)
+local CURSOR_ASPECT = 86 / 128 -- picture width / height
+local cursor_picture = nil -- Picture once loaded; false when the picture could not be loaded
+
+local function cursor_image(): any?
+	if cursor_picture == false then return nil end
+	if cursor_picture ~= nil then return cursor_picture end
+	local ok, pic = pcall(D.picture, CURSOR_PATH, CURSOR_NAME)
+	if ok and type(pic) == "table" then
+		cursor_picture = pic
+		return pic
+	end
+	cursor_picture = false
+	log("cursor picture " .. CURSOR_PATH .. " not loaded: " .. tostring(pic))
+	return nil
+end
+
+-- Fallback for a missing cursor.png: the same pointer as horizontal spans per row in
+-- 0..1 of the picture box ({start, width} fractions); black silhouette, then white face.
+local CURSOR_SILHOUETTE = {
+	{{0.0, 0.093}}, {{0.0, 0.18}}, {{0.0, 0.273}}, {{0.0, 0.366}}, {{0.0, 0.459}},
+	{{0.0, 0.552}}, {{0.0, 0.634}}, {{0.0, 0.727}}, {{0.0, 0.82}}, {{0.0, 0.913}},
+	{{0.0, 1.0}}, {{0.0, 0.971}}, {{0.0, 0.82}}, {{0.0, 0.669}}, {{0.0, 0.669}},
+	{{0.0, 0.703}}, {{0.0, 0.733}}, {{0.0, 0.273}, {0.337, 0.43}}, {{0.0, 0.203}, {0.372, 0.424}},
+	{{0.0, 0.14}, {0.401, 0.43}}, {{0.0, 0.064}, {0.43, 0.43}}, {{0.459, 0.436}},
+	{{0.494, 0.43}}, {{0.523, 0.413}}, {{0.558, 0.297}}, {{0.587, 0.163}},
+}
+local CURSOR_FACE = {
+	{}, {}, {{0.064, 0.035}}, {{0.064, 0.128}}, {{0.064, 0.227}}, {{0.064, 0.32}},
+	{{0.064, 0.395}}, {{0.064, 0.494}}, {{0.064, 0.587}}, {{0.064, 0.68}},
+	{{0.064, 0.762}}, {{0.064, 0.674}}, {{0.064, 0.523}}, {{0.064, 0.483}},
+	{{0.064, 0.512}}, {{0.064, 0.227}, {0.372, 0.233}}, {{0.064, 0.157}, {0.401, 0.238}},
+	{{0.064, 0.081}, {0.43, 0.244}}, {{0.465, 0.238}}, {{0.5, 0.233}}, {{0.523, 0.238}},
+	{{0.558, 0.238}}, {{0.593, 0.233}}, {{0.622, 0.157}}, {}, {},
+}
+
+local function draw_cursor_fallback(x: number, y: number, w: number, h: number)
+	local rh = h / #CURSOR_SILHOUETTE
+	for i, spans in CURSOR_SILHOUETTE do
+		local yy = y + (i - 1) * rh
+		for _, s in spans do D.rect(x + s[1] * w, yy, s[2] * w, rh + 0.3, { 0, 0, 0, 1 }) end
+	end
+	for i, spans in CURSOR_FACE do
+		local yy = y + (i - 1) * rh
+		for _, s in spans do D.rect(x + s[1] * w, yy, s[2] * w, rh + 0.3, { 255, 255, 255, 1 }) end
+	end
+end
+
+local function draw_native_cursor()
+	if not native_input_mode or not native_cursor.inside then return end
+	local uw, uh = D.width(), D.height()
+	local x = math.clamp(native_cursor.x, 0, 1) * uw
+	local y = math.clamp(native_cursor.y, 0, 1) * uh
+	local h = CURSOR_HEIGHT * (if cursor_scale == 1 then 0.5 else 1) -- 2X default; 1X halves width and height
+	local w = h * CURSOR_ASPECT
+	local pic = cursor_image()
+	if pic then
+		D.image(pic, x, y, w, h)
+	else
+		draw_cursor_fallback(x, y, w, h)
+	end
+end
+
 local function draw_page()
 	local f = frames[#frames]
 	if f then
@@ -153,6 +237,7 @@ local function draw_page()
 	else
 		D.rect(0, 0, D.width(), D.height(), { 11, 11, 12, 1 })
 	end
+	draw_native_cursor()
 end
 
 local function render(dt: number)
@@ -163,11 +248,26 @@ local function render(dt: number)
 		error("the phone is not in the player's hand")
 	end
 	if rt.entity and rt.entity ~= e then error("the phone changed") end
+	local now_clock = vise.time.clock()
+	local tick_gap = if last_tick_at > 0 then now_clock - last_tick_at else 0
+	if tick_gap > 0.5 then tick_gap = 0 end -- first tick after a pause: no throttle
+	last_tick_at = now_clock
 	local pending = pending_frame
 	if pending then
-		pending_frame = nil
-		on_frame(pending.path, pending.seq)
+		local slow = last_decode_tick and tick_gap > BUDGET_SLOW_TICK
+		if slow then
+			last_decode_tick = false -- keep pending_frame: newest frame wins on the next tick
+			if now_clock - last_budget_log > 10 then
+				last_budget_log = now_clock
+				log(string.format("frame budget: tick gap %.0f ms, decoding web frames every other tick", tick_gap * 1000))
+			end
+		else
+			pending_frame = nil
+			on_frame(pending.path, pending.seq)
+			last_decode_tick = true
+		end
 	end
+	if native_input_mode then cursor_image() end -- load the pointer picture outside the render pass
 	if not rt.id then
 		local id = call("GRAPHICS::_ALLOCATE_RENDER_TARGET", "i32,i32,i32,b->i32", W, H, RT_FORMAT, false)
 		if type(id) ~= "number" or id <= 0 then error("no render target") end
@@ -212,6 +312,8 @@ end
 -- ---- opening and closing --------------------------------------------------------------
 local function close(reason: string)
 	native_input_mode = false
+	native_cursor.inside = false
+	native_cursor.buttons = 0
 	pending_frame = nil
 	if not open_app then return end
 	log("closed " .. open_app .. " (" .. reason .. ")")
@@ -239,6 +341,8 @@ local function open(id: string)
 	end
 	pending_open = nil
 	native_input_mode = false
+	native_cursor.inside = false
+	native_cursor.buttons = 0
 	open_app, newest_seq, closing, opened_at = id, 0, false, vise.time.clock()
 	pending_frame = nil
 	to_host({ t = "open", app = id })
@@ -364,7 +468,16 @@ vise.events.on("phone_kit.host", function(msg)
 		end
 	elseif t == "native_mode" then
 		native_input_mode = msg.active == true
+		if not native_input_mode then native_cursor.inside = false; native_cursor.buttons = 0 end
 		log("native mode " .. (if native_input_mode then "enabled" else "disabled") .. "; armed=" .. tostring(msg.armed))
+	elseif t == "native_cursor" then
+		if native_input_mode then
+			native_cursor.inside = msg.inside == true
+			native_cursor.x = if type(msg.x) == "number" then msg.x else native_cursor.x
+			native_cursor.y = if type(msg.y) == "number" then msg.y else native_cursor.y
+			native_cursor.buttons = if type(msg.buttons) == "number" then msg.buttons else 0
+			native_cursor.seq = if type(msg.seq) == "number" then msg.seq else native_cursor.seq
+		end
 	elseif t == "native_status" then
 		log("native status: " .. tostring(msg.event) .. " (" .. tostring(msg.detail) .. ")")
 		if msg.event == "pipe_disconnected" then
@@ -390,6 +503,13 @@ vise.events.on("phone_kit.host", function(msg)
 		end
 		close("left the app")
 	elseif t == "emit" then
+		if msg.name == "cursor_size" and (msg.app == nil or msg.app == open_app) then
+			local scale = if msg.v == 1 then 1 else 2
+			if scale ~= cursor_scale then
+				cursor_scale = scale
+				log("cursor size " .. (if cursor_scale == 1 then "1X (half)" else "2X (default)"))
+			end
+		end
 		vise.events.emit("phone_kit.app", { app = msg.app, name = msg.name, v = msg.v })
 	elseif t == "gone" then
 		local was_open = open_app ~= nil
@@ -472,9 +592,10 @@ local function tick(dt: number)
 		render(dt)
 		return
 	end
-	-- R returns RealWeb to the in-game phone home screen.
+	-- Ordinary-mode R asks the Host to return to RealWeb's own home page first, and
+	-- to phone home only when already there.
 	local r_ok, r_pressed = pcall(vise.input.key_just_pressed, "R")
-	if r_ok and r_pressed then close("keyboard R: return to phone home"); return end
+	if r_ok and r_pressed then to_host({ t = "return_app_home" }); return end
 	if not phone.is_open() then
 		close("phone put away")
 		return

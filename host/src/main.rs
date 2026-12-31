@@ -21,7 +21,7 @@ mod protocol;
 
 use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Write};
-use std::sync::{Arc, atomic::{AtomicBool, AtomicIsize, Ordering}};
+use std::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicIsize, Ordering}};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -119,6 +119,9 @@ struct Host {
     game: Option<HANDLE>,
     view: Option<View>,
     app: Option<String>,
+    /// Local app page URL (https://app.phone-kit/apps/<app>/<entry>) used by R to return
+    /// from an external website to RealWeb's home screen.
+    home_url: Option<String>,
     files: std::collections::HashMap<String, (Vec<PathBuf>, apps::Access)>,
     seq: u64,
     last_hash: u64,
@@ -145,15 +148,52 @@ struct Host {
     screencast_first_invalid_since_valid: Option<Instant>,
     pending_mobile: Option<bool>,
     mobile_mode: bool,
+    /// Set by NavigationCompleted: WebView2 drops device-metrics overrides on
+    /// cross-process navigation, which lets the page expand its layout viewport and
+    /// makes the first frame enormously expensive. The timer re-applies the override
+    /// on the next tick.
+    pending_reapply_device: bool,
     native_active: bool,
+    /// Collapses duplicate ordinary-mode R requests arriving from ASI, VISE and Luau.
+    /// Keep this short: a long window makes two intentional quick taps feel unresponsive.
+    last_app_home: Option<Instant>,
     page_w: f64,
     page_h: f64,
     mouse: input::MouseState,
+    /// Latest raw pointer sample for the game-side cursor overlay. Updated before CDP dispatch.
+    /// The Luau runtime consumes one coalesced snapshot per handset render tick.
+    native_cursor_inside: bool,
+    native_cursor_x: f64,
+    native_cursor_y: f64,
+    native_cursor_buttons: u32,
+    native_cursor_seq: u64,
+    /// Serialized CDP mouse pipeline: at most one DevTools mouse command is in flight.
+    /// Pending pure-move batches are coalesced to the newest position; button/wheel edges
+    /// remain ordered and are never discarded. The visible game-side cursor is a separate
+    /// latest-sample snapshot and never waits for this queue.
+    mouse_queue: std::collections::VecDeque<MouseBatch>,
+    active_mouse_batch: Option<MouseBatch>,
+    mouse_dispatching: bool,
+    /// Generation of the CDP mouse command the dispatcher is waiting for. A completion
+    /// from an older generation (arriving after a timeout fallback) no longer advances
+    /// the queue.
+    mouse_inflight: u64,
+    mouse_inflight_since: Option<Instant>,
+    mouse_inflight_timeouts: u32,
     render: Option<(u32, u32)>, // (frames wanted, frames written) in --render mode
     pad: std::collections::VecDeque<String>, // --pad: buttons pressed one by one in --render mode
     next_pad: Instant,
     quit: bool,
     native_armed: Arc<AtomicBool>,
+}
+
+#[derive(Clone)]
+struct MouseBatch {
+    actions: Vec<String>,
+    page_message: Value,
+    move_only: bool,
+    next_action: usize,
+    queued_at: Instant,
 }
 
 #[derive(Clone)]
@@ -236,6 +276,7 @@ fn run(a: Args) -> Result<(), String> {
         game,
         view: None,
         app: None,
+        home_url: None,
         files: Default::default(),
         seq: 0,
         last_hash: 0,
@@ -254,10 +295,23 @@ fn run(a: Args) -> Result<(), String> {
         screencast_first_invalid_since_valid: None,
         pending_mobile: None,
         mobile_mode: false,
+        pending_reapply_device: false,
         native_active: false,
+        last_app_home: None,
         page_w: coords::DEFAULT_WIDTH,
         page_h: coords::DEFAULT_HEIGHT,
         mouse: input::MouseState::new(),
+        native_cursor_inside: false,
+        native_cursor_x: 0.5,
+        native_cursor_y: 0.5,
+        native_cursor_buttons: 0,
+        native_cursor_seq: 0,
+        mouse_queue: std::collections::VecDeque::new(),
+        active_mouse_batch: None,
+        mouse_dispatching: false,
+        mouse_inflight: 0,
+        mouse_inflight_since: None,
+        mouse_inflight_timeouts: 0,
         render: a.render.as_ref().map(|_| (a.frames, 0)),
         pad: a.pad.into_iter().collect(),
         next_pad: Instant::now() + Duration::from_millis(1500),
@@ -343,7 +397,7 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
 }
 
 /// Drains queued commands. Consecutive plain pointer moves are coalesced so a burst of pipe
-/// events costs one CDP round-trip and one page cursor update instead of a backlog of stale
+/// events costs one CDP round-trip instead of a backlog of stale
 /// positions.
 fn drain_commands(lines: Vec<String>) {
     let mut pending_move: Option<Value> = None;
@@ -403,6 +457,7 @@ fn tick() {
     let lines: Vec<String> = with_host(|h| h.rx.try_iter().collect()).unwrap_or_default();
     drain_commands(lines);
     deliver_pending_screencast();
+    mouse_dispatch_watchdog();
     let game_gone = with_host(|h| {
         h.game.is_some_and(|g| unsafe { WaitForSingleObject(g, 0) } == WAIT_OBJECT_0)
     })
@@ -429,6 +484,21 @@ fn tick() {
     if let Some(mobile) = pending_mode {
         log(format!("page asked for browser mode: mobile={mobile}"));
         if let Some(view) = with_host(|h| h.view.clone()).flatten() {
+            apply_device_mode(&view, mobile);
+        }
+    }
+    let reapply_device = with_host(|h| {
+        if h.pending_reapply_device {
+            h.pending_reapply_device = false;
+            Some(h.mobile_mode)
+        } else {
+            None
+        }
+    })
+    .flatten();
+    if let Some(mobile) = reapply_device {
+        if let Some(view) = with_host(|h| h.view.clone()).flatten() {
+            log(format!("navigation dropped device metrics; reapplying override (mobile={mobile})"));
             apply_device_mode(&view, mobile);
         }
     }
@@ -614,14 +684,29 @@ fn command(v: &Value) {
         // One message per rendered phone frame from the Luau runtime. Once seen,
         // capture is paced by these game ticks instead of free-running.
         "tick" => {
-            with_host(|h| {
+            let cursor = with_host(|h| {
                 h.tick_sync = true;
                 h.tick_pending = true;
-            });
+                if h.native_active {
+                    Some(json!({
+                        "t": "native_cursor",
+                        "inside": h.native_cursor_inside,
+                        "x": h.native_cursor_x,
+                        "y": h.native_cursor_y,
+                        "buttons": h.native_cursor_buttons,
+                        "seq": h.native_cursor_seq
+                    }))
+                } else { None }
+            }).flatten();
+            if let Some(cursor) = cursor { send(cursor); }
         },
         "navigate" => {
             if let Some(url) = v["url"].as_str() { navigate(url); }
         }
+        // Keyboard/mouse (native input) navigation: Esc goes back in the external page's
+        // history. Ordinary-mode R asks for return_app_home (RealWeb home first, then phone home).
+        "browser_back" => browser_back(),
+        "return_app_home" => return_app_home(),
         "quit" => {
             close();
             with_host(|h| h.quit = true);
@@ -630,15 +715,17 @@ fn command(v: &Value) {
         // Everything else is for the page: pad buttons, keys, pointer moves, replies to calls, events.
         "pad" | "key" | "pointer" | "click" | "scroll" | "reply" | "event" => post_to_page(v),
         "native_mouse" => {
-            // Paint the in-page cursor first; the synchronous CDP call below pumps the message
-            // loop and can take a few milliseconds before the page even sees the move.
-            post_to_page(v);
+            // Update the independent game-side cursor snapshot first, then enqueue trusted
+            // CDP input for the page. Cursor rendering never waits for CDP completion.
             dispatch_native_mouse(v);
         },
         "native_key" => dispatch_native_key(v),
         "native_mode" => {
             let active = v["active"].as_bool().unwrap_or(false);
-            with_host(|h| h.native_active = active);
+            with_host(|h| {
+                h.native_active = active;
+                if !active { h.native_cursor_inside = false; h.native_cursor_buttons = 0; }
+            });
             if !active {
                 // Ensure a lost mouse-up cannot leave Chromium holding a button.
                 dispatch_native_mouse(&json!({"inside":false}));
@@ -671,17 +758,14 @@ fn command(v: &Value) {
 // Coordinates come from `coords`, button state from `input`, payloads from `protocol`.
 
 struct MousePlan {
-    webview: ICoreWebView2,
-    /// Cursor position in page CSS pixels.
     css_x: f64,
     css_y: f64,
-    /// Position sent to CDP (scaled by the active device mode).
     cdp_x: f64,
     cdp_y: f64,
     update: input::Update,
-    /// False when the cursor left the view: only releases are sent.
     moved: bool,
     wheel: f64,
+    page_message: Value,
 }
 
 fn dispatch_native_mouse(v: &Value) {
@@ -693,85 +777,231 @@ fn dispatch_native_mouse(v: &Value) {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
-    // Do all state work inside the borrow, then release it before any CDP call: CDP calls
-    // pump the message loop and must never re-enter `with_host` while it is borrowed.
+    // Publish the newest sample for the game-side overlay immediately. This state is
+    // deliberately independent of the serialized CDP queue and its completion callback.
+    with_host(|h| {
+        h.native_cursor_inside = m.inside != Some(false);
+        if h.native_cursor_inside {
+            h.native_cursor_x = (m.x / coords::NORMALIZED_MAX).clamp(0.0, 1.0);
+            h.native_cursor_y = (m.y / coords::NORMALIZED_MAX).clamp(0.0, 1.0);
+            h.native_cursor_buttons = m.buttons;
+        } else {
+            h.native_cursor_buttons = 0;
+        }
+        h.native_cursor_seq = h.native_cursor_seq.wrapping_add(1);
+    });
+    // Do all state work inside the borrow, then release it before queuing CDP work.
     let plan = with_host(|h| {
-        let webview = h.view.as_ref()?.webview.clone();
         let vp = coords::Viewport::for_mode(h.mobile_mode, h.page_w, h.page_h);
         if m.inside == Some(false) {
-            // The cursor left the view: release everything at the last known position so
-            // Chromium is never left with a stuck button.
             let update = h.mouse.leave();
-            if update.transitions.is_empty() {
-                return None;
-            }
             let (nx, ny) = h.mouse.last_position();
             let (css_x, css_y) = (nx * vp.inner_w, ny * vp.inner_h);
             let (cdp_x, cdp_y) = vp.css_to_cdp(css_x, css_y);
-            return Some(MousePlan { webview, css_x, css_y, cdp_x, cdp_y, update, moved: false, wheel: 0.0 });
+            return Some(MousePlan {
+                css_x, css_y, cdp_x, cdp_y, update, moved: false, wheel: 0.0,
+                page_message: v.clone(),
+            });
         }
         let nx = (m.x / coords::NORMALIZED_MAX).clamp(0.0, 1.0);
         let ny = (m.y / coords::NORMALIZED_MAX).clamp(0.0, 1.0);
         let (css_x, css_y) = (nx * vp.inner_w, ny * vp.inner_h);
         let (cdp_x, cdp_y) = vp.css_to_cdp(css_x, css_y);
         let update = h.mouse.update(nx, ny, m.buttons, now_ms);
-        Some(MousePlan { webview, css_x, css_y, cdp_x, cdp_y, update, moved: true, wheel: m.wheel })
-    })
-    .flatten();
+        Some(MousePlan {
+            css_x, css_y, cdp_x, cdp_y, update, moved: true, wheel: m.wheel,
+            page_message: v.clone(),
+        })
+    }).flatten();
     if let Some(plan) = plan {
-        execute_mouse_plan(plan);
+        enqueue_mouse_plan(plan);
     }
 }
 
-fn execute_mouse_plan(plan: MousePlan) {
+fn enqueue_mouse_plan(plan: MousePlan) {
     let prior = plan.update.prior_buttons;
     let next = plan.update.effective_buttons;
     for s in &plan.update.suppressed {
         log(format!(
             "duplicate press suppressed: {} at ({:.1},{:.1}) +{}ms",
-            s.button.name(),
-            plan.css_x,
-            plan.css_y,
-            s.waited_ms
+            s.button.name(), plan.css_x, plan.css_y, s.waited_ms
         ));
     }
+
+    let mut actions = Vec::new();
     if plan.moved {
-        // Pure pointer movement is fire-and-forget: the visible cursor is painted by the
-        // page's own native_mouse message, while a synchronous CDP round-trip here stalled
-        // the UI thread on every mouse sample and added input latency.
-        cdp_call_async(
-            &plan.webview,
-            "Input.dispatchMouseEvent",
-            &protocol::cdp_mouse_moved(plan.cdp_x, plan.cdp_y, next),
-        );
+        // A move that shares a sample with a button edge must describe the state
+        // BEFORE that edge. Sending `next` here marks the button as already held
+        // on mouseMoved, before Chromium receives mousePressed/mouseReleased; this
+        // can prevent the renderer from forming a normal click sequence.
+        actions.push(protocol::cdp_mouse_moved(plan.cdp_x, plan.cdp_y, prior));
     }
     for t in &plan.update.transitions {
         let bit = t.button.bit();
         let typ = if t.down { "mousePressed" } else { "mouseReleased" };
-        // CDP expects `buttons` to be the buttons down *after* the event: on a release the
-        // released bit must be cleared (passing it made Chromium think the button was
-        // still held, so no click event was ever produced).
+        // CDP expects buttons to describe the state after this event.
         let held = if t.down { next } else { next & !bit };
         log(format!(
             "native mouse {typ} {} at ({:.1},{:.1}) css ({:.1},{:.1}) buttons {prior}->{next}",
-            t.button.name(),
-            plan.cdp_x,
-            plan.cdp_y,
-            plan.css_x,
-            plan.css_y
+            t.button.name(), plan.cdp_x, plan.cdp_y, plan.css_x, plan.css_y
         ));
-        cdp_call(
-            &plan.webview,
-            "Input.dispatchMouseEvent",
-            &protocol::cdp_mouse_button(typ, plan.cdp_x, plan.cdp_y, t.button.name(), held, 1),
-        );
+        actions.push(protocol::cdp_mouse_button(
+            typ, plan.cdp_x, plan.cdp_y, t.button.name(), held, 1
+        ));
     }
     if plan.moved && plan.wheel != 0.0 {
-        cdp_call_async(
-            &plan.webview,
-            "Input.dispatchMouseEvent",
-            &protocol::cdp_mouse_wheel(plan.cdp_x, plan.cdp_y, 0.0, -plan.wheel, next),
-        );
+        actions.push(protocol::cdp_mouse_wheel(
+            plan.cdp_x, plan.cdp_y, 0.0, -plan.wheel, next
+        ));
+    }
+    let move_only = plan.moved && plan.wheel == 0.0 && plan.update.transitions.is_empty();
+    let batch = MouseBatch {
+        actions,
+        page_message: plan.page_message,
+        move_only,
+        next_action: 0,
+        queued_at: Instant::now(),
+    };
+
+    let should_start = with_host(|h| {
+        push_mouse_batch(&mut h.mouse_queue, batch);
+        if h.mouse_dispatching {
+            false
+        } else {
+            h.mouse_dispatching = true;
+            true
+        }
+    }).unwrap_or(false);
+    if should_start {
+        advance_mouse_dispatch();
+    }
+}
+
+fn push_mouse_batch(queue: &mut std::collections::VecDeque<MouseBatch>, batch: MouseBatch) {
+    // Replace only the newest not-yet-dispatched move. Never coalesce across a click,
+    // release, wheel event, or the currently in-flight CDP operation.
+    if batch.move_only {
+        if let Some(back) = queue.back_mut().filter(|b| b.move_only) {
+            *back = batch;
+            return;
+        }
+    }
+    queue.push_back(batch);
+}
+
+/// Run exactly one CDP mouse command at a time. This prevents the 2 ms ASI sampler from
+/// building an unbounded queue of stale `mouseMoved` commands when WebView2 is busy.
+/// A run of pending move-only samples collapses to the latest position; discrete edges stay
+/// FIFO. The game-side cursor overlay is updated from a separate latest-sample snapshot.
+///
+/// A heavily loaded page (video sites) can hold one command's completion for seconds, which
+/// used to freeze clicks and button releases behind it. After MOUSE_ACK_TIMEOUT the
+/// dispatcher stops waiting for that completion and moves on; the late completion belongs
+/// to an older generation and is ignored.
+const MOUSE_ACK_TIMEOUT: Duration = Duration::from_millis(120);
+const MOUSE_ACK_MAX_TIMEOUTS: u32 = 3;
+
+fn mouse_action_complete(gen: u64) {
+    let current = with_host(|h| {
+        if h.mouse_inflight == gen && h.mouse_inflight_since.is_some() {
+            h.mouse_inflight_since = None;
+            h.mouse_inflight_timeouts = 0;
+            true
+        } else {
+            false
+        }
+    })
+    .unwrap_or(false);
+    if current {
+        advance_mouse_dispatch();
+    }
+}
+
+fn mouse_dispatch_watchdog() {
+    let stalled = with_host(|h| {
+        if !h.mouse_dispatching || h.mouse_inflight_timeouts >= MOUSE_ACK_MAX_TIMEOUTS {
+            return false;
+        }
+        if !h.mouse_inflight_since.is_some_and(|t| t.elapsed() >= MOUSE_ACK_TIMEOUT) {
+            return false;
+        }
+        h.mouse_inflight_timeouts += 1;
+        h.mouse_inflight_since = None;
+        h.mouse_inflight += 1; // a late completion of the old command must not advance the queue
+        log(format!(
+            "mouse dispatch: no CDP completion after {} ms; sending the next input",
+            MOUSE_ACK_TIMEOUT.as_millis()
+        ));
+        true
+    })
+    .unwrap_or(false);
+    if stalled {
+        advance_mouse_dispatch();
+    }
+}
+
+fn advance_mouse_dispatch() {
+    enum Work {
+        Action(ICoreWebView2, String, Option<u128>),
+        Page(Value),
+        Idle,
+    }
+    loop {
+        let work = with_host(|h| {
+            if h.active_mouse_batch.is_none() {
+                h.active_mouse_batch = h.mouse_queue.pop_front();
+            }
+            let Some(batch) = h.active_mouse_batch.as_mut() else {
+                h.mouse_dispatching = false;
+                h.mouse_inflight_since = None;
+                h.mouse_inflight_timeouts = 0;
+                return Work::Idle;
+            };
+            if batch.next_action < batch.actions.len() {
+                let first_action = batch.next_action == 0;
+                let queued_ms = if first_action { Some(batch.queued_at.elapsed().as_millis()) } else { None };
+                let params = batch.actions[batch.next_action].clone();
+                batch.next_action += 1;
+                if let Some(view) = h.view.as_ref() {
+                    return Work::Action(view.webview.clone(), params, queued_ms);
+                }
+                // No WebView: discard stale input and reset the dispatcher so a later
+                // browser session can accept mouse input normally.
+                h.active_mouse_batch = None;
+                h.mouse_queue.clear();
+                h.mouse_dispatching = false;
+                h.mouse_inflight_since = None;
+                h.mouse_inflight_timeouts = 0;
+                return Work::Idle;
+            }
+            let message = batch.page_message.clone();
+            h.active_mouse_batch = None;
+            Work::Page(message)
+        });
+        match work {
+            Some(Work::Action(webview, params, queued_ms)) => {
+                if let Some(ms) = queued_ms.filter(|ms| *ms >= 25) {
+                    log(format!("mouse dispatch backlog: newest sample waited {ms} ms before CDP"));
+                }
+                // Every dispatched command gets a fresh generation. Its completion only
+                // advances the queue while that generation is still the awaited one.
+                let gen = with_host(|h| {
+                    h.mouse_inflight += 1;
+                    h.mouse_inflight_since = Some(Instant::now());
+                    h.mouse_inflight
+                })
+                .unwrap_or(0);
+                cdp_call_async_with_completion(
+                    &webview,
+                    "Input.dispatchMouseEvent",
+                    &params,
+                    Box::new(move || mouse_action_complete(gen)),
+                );
+                return;
+            }
+            Some(Work::Page(message)) => post_to_page(&message),
+            Some(Work::Idle) | None => return,
+        }
     }
 }
 
@@ -791,7 +1021,9 @@ fn dispatch_native_key(v: &Value) {
         "unmodifiedText": text, "autoRepeat": k.repeat,
         "isKeypad": false
     });
-    cdp_call(&webview, "Input.dispatchKeyEvent", &payload.to_string());
+    // Fire-and-forget: a blocking wait here used to stall the host's message pump behind a
+    // busy page, delaying the next typed key, click and frame delivery.
+    cdp_call_async(&webview, "Input.dispatchKeyEvent", &payload.to_string());
 }
 
 fn native_key_names(vk: u32, text: &str, shift: bool) -> (String, String) {
@@ -869,6 +1101,8 @@ fn open(app: &str) {
     let files = apps::files(&root, app);
     with_host(|h| {
         h.app = Some(app.to_string());
+        h.home_url = None;
+        h.last_app_home = None;
         h.native_armed.store(true, Ordering::Release);
         log("host open(): native_armed = true");
         h.files = files;
@@ -886,6 +1120,7 @@ fn open(app: &str) {
         h.screencast_first_invalid_since_valid = None;
         let view = h.view.as_ref().unwrap();
         let url = format!("https://{HOST_NAME}/apps/{app}/{entry}");
+        h.home_url = Some(url.clone());
         let url = CoTaskMemPWSTR::from(url.as_str());
         unsafe {
             if let Ok(w8) = view.webview.cast::<ICoreWebView2_8>() {
@@ -1013,6 +1248,89 @@ fn navigate(raw: &str) {
     });
 }
 
+/// Current top-level URL of the WebView. Used to tell external pages apart from the local
+/// RealWeb home page so browser Back/Home shortcuts do not bounce unexpectedly.
+fn current_source(webview: &ICoreWebView2) -> Option<String> {
+    let mut uri = PWSTR::null();
+    unsafe {
+        if webview.Source(&mut uri).is_ok() {
+            let s = CoTaskMemPWSTR::from(uri).to_string();
+            if !s.is_empty() { return Some(s); }
+        }
+    }
+    None
+}
+
+/// Keyboard/mouse mode Esc: go back in the external page's history. On RealWeb's own home
+/// page there is nothing to go back to (history.back() would reopen the previous website),
+/// so ignore it there.
+fn browser_back() {
+    let Some(view) = with_host(|h| h.view.clone()).flatten() else { return };
+    if current_source(&view.webview).is_some_and(|u| u.starts_with(&format!("https://{HOST_NAME}/"))) {
+        log("browser back ignored: already on RealWeb home");
+        return;
+    }
+    unsafe {
+        let mut can = windows::core::BOOL(0);
+        match view.webview.CanGoBack(&mut can) {
+            Ok(()) if can.as_bool() => match view.webview.GoBack() {
+                Ok(()) => log("browser back: GoBack"),
+                Err(e) => log(format!("browser back failed: {e}")),
+            },
+            Ok(()) => log("browser back: no previous page in history"),
+            Err(e) => log(format!("browser back: CanGoBack failed: {e}")),
+        }
+    }
+}
+
+const APP_HOME_REQUEST_DEBOUNCE: Duration = Duration::from_millis(180);
+
+fn is_duplicate_app_home_request(last: Option<Instant>, now: Instant) -> bool {
+    last.is_some_and(|t| now.saturating_duration_since(t) < APP_HOME_REQUEST_DEBOUNCE)
+}
+
+/// Return from an external website to the app's local home page.
+fn browser_home() {
+    let Some((view, home)) = with_host(|h| {
+        let home = h.home_url.clone()?;
+        let view = h.view.clone()?;
+        Some((view, home))
+    }).flatten() else { return };
+    if current_source(&view.webview).is_some_and(|u| u.starts_with(&format!("https://{HOST_NAME}/"))) {
+        log("browser home ignored: already on RealWeb home");
+        return;
+    }
+    log(format!("browser home: navigating to {home}"));
+    navigate(&home);
+}
+
+/// Ordinary (non keyboard/mouse) mode R: on an external website, return to RealWeb's own
+/// home page first; when already on the home page, tell the runtime to exit to the phone
+/// home screen. The ASI, VISE key callback and Luau tick can all report the same R press,
+/// so a short debounce collapses them into one action.
+fn return_app_home() {
+    let first = with_host(|h| {
+        let now = Instant::now();
+        if is_duplicate_app_home_request(h.last_app_home, now) {
+            false
+        } else {
+            h.last_app_home = Some(now);
+            true
+        }
+    }).unwrap_or(false);
+    if !first { return; }
+    let Some(view) = with_host(|h| h.view.clone()).flatten() else {
+        send(json!({"t":"return_home"}));
+        return;
+    };
+    if current_source(&view.webview).is_some_and(|u| u.starts_with(&format!("https://{HOST_NAME}/"))) {
+        log("ordinary R on RealWeb home: returning to phone home");
+        send(json!({"t":"return_home"}));
+    } else {
+        browser_home();
+    }
+}
+
 fn urlencoding_fallback(input: &str) -> String {
     let mut out = String::new();
     for b in input.bytes() {
@@ -1026,6 +1344,8 @@ fn close() {
     let was_screencast = with_host(|h| {
         let mut was = false;
         if h.app.take().is_some() {
+            h.home_url = None;
+            h.last_app_home = None;
             was = h.screencast;
             h.screencast = false;
             h.screencast_pending = None;
@@ -1183,15 +1503,14 @@ fn create_view() -> Result<View, String> {
     .map_err(|e| format!("{e:?}"))?;
 
     // Remote websites do not receive the privileged phone-kit bridge. They get a small
-    // adapter: a virtual cursor drawn inside the page (so it is part of the frame shown on
-    // the phone) driven by the game's d-pad (move), A (click), X/Y (scroll) and B (back),
-    // plus a keyboard-event adapter so VISE keyboard input can reach ordinary web forms.
+    // input adapter for CSS-coordinate click fallback and keyboard routing. The visible
+    // native pointer is drawn separately by Luau on the phone render target, not in this page.
     let remote_keys = r##"if (window.chrome && window.chrome.webview) {
       (() => {
         if (window.top !== window) return;
         const W=()=>window.innerWidth||345, H=()=>window.innerHeight||603;
-        let x=W()/2, y=H()/2, cursor=null, mode=false, buttons=0;
-        let lastRealDown=0, lastDownX=0, lastDownY=0, pendingClick=null;
+        let x=W()/2, y=H()/2, mode=false, buttons=0;
+        let realDowns=0, claimedDowns=0, lastDownX=0, lastDownY=0, pendingClick=null;
         const downKeys=new Map();
         function dbg(s){try{window.chrome.webview.postMessage({t:'log',m:String(s)});}catch(_){}}
         // If Chromium's CDP mousedown never reaches the page for a press the Host sent, fall
@@ -1213,7 +1532,7 @@ fn create_view() -> Result<View, String> {
         }
         window.addEventListener('mousedown',e=>{
           if(e.isTrusted===false)return;
-          lastRealDown=Date.now();lastDownX=e.clientX;lastDownY=e.clientY;
+          realDowns++;lastDownX=e.clientX;lastDownY=e.clientY;
           if(mode)dbg('CDP mousedown @'+Math.round(e.clientX)+','+Math.round(e.clientY));
         },true);
         window.addEventListener('click',e=>{
@@ -1222,40 +1541,30 @@ fn create_view() -> Result<View, String> {
         },true);
         function onPress(xx,yy){
           if(pendingClick)clearTimeout(pendingClick.timer);
-          const t0=Date.now();
           // One press must produce exactly one click (otherwise video players toggle twice:
-          // play then pause). 140 ms after the press, decide:
-          //  - CDP mousedown landed under the cursor (±8 CSS px): done, no DOM click.
-          //  - CDP mousedown landed elsewhere: coordinate mapping failed; log it and click
-          //    under the cursor once (never both).
-          //  - no CDP mousedown at all: click under the cursor once.
-          pendingClick={x:xx,y:yy,t0,timer:setTimeout(()=>{
+          // play then pause). Each trusted CDP mousedown counts once towards at most one
+          // press, and it does not matter whether the page hears about the press before or
+          // after the CDP event arrives. 180 ms after the press: an unclaimed CDP mousedown
+          // means Chromium already clicked for us; otherwise click under the cursor once.
+          pendingClick={x:xx,y:yy,timer:setTimeout(()=>{
             const p=pendingClick;pendingClick=null;
-            const fresh=lastRealDown>=p.t0-120;
-            const dx=Math.abs(lastDownX-p.x), dy=Math.abs(lastDownY-p.y);
-            if(fresh&&dx<=8&&dy<=8){dbg('press '+Math.round(p.x)+','+Math.round(p.y)+' reached the page via CDP');return;}
-            if(fresh&&lastDownX>2&&lastDownY>2&&p.x>2&&p.y>2){
-              dbg('press offset: cursor '+Math.round(p.x)+','+Math.round(p.y)+' vs CDP '+Math.round(lastDownX)+','+Math.round(lastDownY)+' -> clicking under cursor');
-            }else{
-              dbg('press '+Math.round(p.x)+','+Math.round(p.y)+' no CDP mousedown -> clicking under cursor');
+            if(realDowns>claimedDowns){
+              claimedDowns++;
+              dbg('press '+Math.round(p.x)+','+Math.round(p.y)+' reached the page via CDP');
+              const dx=Math.abs(lastDownX-p.x), dy=Math.abs(lastDownY-p.y);
+              if(dx>8||dy>8)dbg('press CDP position offset: cursor '+Math.round(p.x)+','+Math.round(p.y)+' vs CDP '+Math.round(lastDownX)+','+Math.round(lastDownY));
+              return;
             }
+            dbg('press '+Math.round(p.x)+','+Math.round(p.y)+' no CDP mousedown -> clicking under cursor');
             synthClick(p.x,p.y);
-          },140)};
+          },180)};
         }
         const targetAt=()=>document.elementFromPoint(x,y);
         const opts=(button=0)=>({bubbles:true,cancelable:true,composed:true,view:window,clientX:x,clientY:y,screenX:x,screenY:y,button,buttons,detail:1});
-        function ensure(){
-          if(cursor&&cursor.isConnected)return cursor;
-          const root=document.body||document.documentElement;if(!root)return null;
-          cursor=document.createElement('div');cursor.id='pk-native-pointer';
-          cursor.style.cssText='display:none;position:fixed;left:0;top:0;width:22px;height:22px;z-index:2147483647;pointer-events:none;will-change:transform;';
-          cursor.innerHTML='<svg width="22" height="22" viewBox="0 0 22 22"><path d="M4 2 L4 18 L8.6 13.8 L11.5 20 L14.4 18.6 L11.5 12.6 L17.6 12.6 Z" fill="#fff" stroke="#111" stroke-width="1.6" stroke-linejoin="round"/></svg>';
-          root.appendChild(cursor);return cursor;
-        }
         function move(px,py){
+          // Position is also sent to Luau for an independent in-game overlay. This page
+          // adapter only retains CSS coordinates for click fallback; it draws no cursor.
           x=Math.max(0,Math.min(W()-1,px));y=Math.max(0,Math.min(H()-1,py));
-          const c=ensure();if(c){c.style.display=mode?'block':'none';c.style.transform='translate3d('+x+'px,'+y+'px,0)';}
-          // Actual pointer movement is delivered by the Host through CDP Input.dispatchMouseEvent.
         }
         function button(button,pressed){
           const bit=button===0?1:(button===2?2:4);
@@ -1270,7 +1579,7 @@ fn create_view() -> Result<View, String> {
         window.addEventListener('resize',reportGeomSoon);
         if(window.visualViewport&&window.visualViewport.addEventListener)window.visualViewport.addEventListener('resize',reportGeomSoon);
         function setMode(active){
-          const was=mode;mode=!!active;const c=ensure();if(c)c.style.display=mode?'block':'none';
+          const was=mode;mode=!!active;
           if(mode&&!was){dbg('adapter mode on: inner='+W()+'x'+H()+' dpr='+window.devicePixelRatio+' vv='+(window.visualViewport?Math.round(window.visualViewport.width)+'x'+Math.round(window.visualViewport.height)+'@'+Math.round(window.visualViewport.scale*100)+'%':'none')+' scroll='+Math.round(window.scrollX)+','+Math.round(window.scrollY));reportGeom();}
           if(was&&!mode){
             const t=document.activeElement||document.body;
@@ -1280,13 +1589,13 @@ fn create_view() -> Result<View, String> {
             buttons=0;
           }
         }
-        if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',()=>{ensure();setMode(false);});else{ensure();setMode(false);}
+        if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',()=>{setMode(false);});else{setMode(false);}
         window.chrome.webview.addEventListener('message',e=>{
           const m=e.data||{};
           if(m.t==='native_mode'){setMode(m.active===true);return;}
           if(!mode)return;
           if(m.t==='native_mouse'){
-            if(m.inside===false){for(const [bit,b] of [[1,0],[2,2],[4,1]])if(buttons&bit)button(b,false);buttons=0;const c=ensure();if(c)c.style.display='none';return;}
+            if(m.inside===false){for(const [bit,b] of [[1,0],[2,2],[4,1]])if(buttons&bit)button(b,false);buttons=0;return;}
             move((Number(m.x)||0)/65535*W(),(Number(m.y)||0)/65535*H());
             const next=Number(m.buttons)||0;
             if((next&1)&&!(buttons&1))onPress(x,y);
@@ -1382,9 +1691,9 @@ fn create_view() -> Result<View, String> {
                 &mut token,
             )
             .map_err(|e| e.to_string())?;
-        // A new document (external page, link click, reopen) starts with the in-page cursor
-        // adapter switched off; re-arm it when native input is still active so the cursor
-        // stays visible after navigating away from an app page.
+        // A new document (external page, link click, reopen) starts with the page input
+        // adapter switched off; re-arm it when native input is still active. The visible
+        // cursor itself is rendered by Luau and does not depend on this document script.
         let done_webview = webview.clone();
         webview
             .add_NavigationCompleted(
@@ -1395,6 +1704,7 @@ fn create_view() -> Result<View, String> {
                         if unsafe { a.IsSuccess((&mut b as *mut i32).cast()) }.is_ok() { ok = b != 0; }
                     }
                     log(format!("navigation completed (success={ok})"));
+                    with_host(|h| h.pending_reapply_device = true);
                     if with_host(|h| h.native_active).unwrap_or(false) {
                         let msg = json!({"t":"native_mode","active":true});
                         let msg = msg.to_string();
@@ -1645,6 +1955,41 @@ fn cdp_call_async(webview: &ICoreWebView2, method: &str, params: &str) {
     }
 }
 
+/// Async CDP call with a one-shot completion. The completion is also invoked when WebView2
+/// refuses to start the command, so serialized input cannot become permanently stuck.
+fn cdp_call_async_with_completion(
+    webview: &ICoreWebView2,
+    method: &str,
+    params: &str,
+    completion: Box<dyn FnOnce() + Send>,
+) {
+    let method_w = CoTaskMemPWSTR::from(method);
+    let params_w = CoTaskMemPWSTR::from(params);
+    let method_log = method.to_string();
+    let completion = Arc::new(Mutex::new(Some(completion)));
+    let callback_completion = completion.clone();
+    let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |code, _result| {
+        if let Err(e) = code {
+            log(format!("CDP call failed ({method_log}): {e:?}"));
+        }
+        let done = callback_completion.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(done) = done { done(); }
+        Ok(())
+    }));
+    let started = unsafe {
+        webview.CallDevToolsProtocolMethod(
+            *method_w.as_ref().as_pcwstr(),
+            *params_w.as_ref().as_pcwstr(),
+            &handler,
+        )
+    };
+    if let Err(e) = started {
+        log(format!("CDP call failed to start ({method}): {e:?}"));
+        let done = completion.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(done) = done { done(); }
+    }
+}
+
 fn start_screencast(view: &View) {
     let params = json!({
         "format": "jpeg",
@@ -1728,19 +2073,14 @@ fn on_screencast_event(text: &str) {
     }
 }
 
-/// Hands the newest captured frame to the game when a game tick is waiting (or
-/// immediately in probe/no-tick mode). Frames were already acked on arrival, so this
-/// only decides which freshest frame the game consumes on its tick.
+/// Hands the newest captured frame to the game as soon as it arrives, so the Luau runtime
+/// decodes it on its next render tick instead of one tick later. The runtime already keeps
+/// only the newest frame (one decode per tick), so a burst still costs at most one picture
+/// load per game tick; ticks are not needed as a gate here.
 fn deliver_pending_screencast() {
     let ready = with_host(|h| {
-        if h.app.is_none() || h.screencast_pending.is_none() {
+        if h.app.is_none() {
             return None;
-        }
-        if h.tick_sync && !h.tick_pending {
-            return None;
-        }
-        if h.tick_sync {
-            h.tick_pending = false;
         }
         h.screencast_pending.take()
     })
@@ -1778,6 +2118,54 @@ fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = dir.join(format!("{name}.tmp"));
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(&tmp, dir.join(name))
+}
+
+#[cfg(test)]
+mod mouse_dispatch_queue_tests {
+    use super::*;
+
+    fn batch(id: u64, move_only: bool) -> MouseBatch {
+        MouseBatch {
+            actions: vec![id.to_string()],
+            page_message: json!({"sample": id}),
+            move_only,
+            next_action: 0,
+            queued_at: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn consecutive_pending_moves_keep_only_the_newest_sample() {
+        let mut q = std::collections::VecDeque::new();
+        push_mouse_batch(&mut q, batch(1, true));
+        push_mouse_batch(&mut q, batch(2, true));
+        push_mouse_batch(&mut q, batch(3, true));
+        assert_eq!(q.len(), 1);
+        assert_eq!(q.front().unwrap().actions[0], "3");
+    }
+
+    #[test]
+    fn button_edge_prevents_move_coalescing_across_it() {
+        let mut q = std::collections::VecDeque::new();
+        push_mouse_batch(&mut q, batch(1, true));
+        push_mouse_batch(&mut q, batch(2, false)); // press/release/wheel batch
+        push_mouse_batch(&mut q, batch(3, true));
+        assert_eq!(q.len(), 3);
+        assert_eq!(q[0].actions[0], "1");
+        assert_eq!(q[1].actions[0], "2");
+        assert_eq!(q[2].actions[0], "3");
+    }
+
+    #[test]
+    fn only_the_trailing_move_is_replaced() {
+        let mut q = std::collections::VecDeque::new();
+        push_mouse_batch(&mut q, batch(1, true));
+        push_mouse_batch(&mut q, batch(2, false));
+        push_mouse_batch(&mut q, batch(3, true));
+        push_mouse_batch(&mut q, batch(4, true));
+        assert_eq!(q.len(), 3);
+        assert_eq!(q[2].actions[0], "4");
+    }
 }
 
 #[cfg(test)]
@@ -1819,5 +2207,28 @@ mod screencast_fallback_tests {
         // A new invalid streak must again wait a full timeout.
         assert!(!screencast_needs_fallback(ms(12000), 2, Some(ms(500))));
         assert!(screencast_needs_fallback(ms(14000), 2, Some(ms(1801))));
+    }
+}
+
+
+#[cfg(test)]
+mod app_home_debounce_tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_r_sources_within_window_are_collapsed() {
+        let now = Instant::now();
+        assert!(is_duplicate_app_home_request(Some(now), now + Duration::from_millis(179)));
+    }
+
+    #[test]
+    fn a_new_r_press_after_window_is_accepted() {
+        let now = Instant::now();
+        assert!(!is_duplicate_app_home_request(Some(now), now + Duration::from_millis(180)));
+    }
+
+    #[test]
+    fn first_r_press_is_never_a_duplicate() {
+        assert!(!is_duplicate_app_home_request(None, Instant::now()));
     }
 }
